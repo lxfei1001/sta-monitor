@@ -47,7 +47,7 @@ function renderMonStatus(text, cls) {
 }
 
 let curMonitor = null;   // 供倒计时定时刷新用
-let curSettings = { retryMin: 10, retryMax: 20 };
+let curSettings = { threshold: LX_CONFIG.threshold, retryMin: 10, retryMax: 20 };
 
 function renderMonitor(m) {
   if (!m) { renderMonStatus("未在监控"); return; }
@@ -69,10 +69,13 @@ function renderMonitor(m) {
 
   if (m.status === "success" || m.lastCodes) {
     $("monResult").style.display = "block";
+    // 达标结论由后台按「本轮读取到的阈值」算好并固化，改设置不会重算历史；
+    // 把阈值显示出来，避免看起来像「设置没生效」
     const pass = m.lastPass;
+    const th = m.lastThreshold || curSettings.threshold || LX_CONFIG.threshold;
     $("monBig").textContent = pass
-      ? `🎯 命中 ${m.lastHitCount} 个好仓（达标）`
-      : `最近一轮命中 ${m.lastHitCount || 0} 个好仓`;
+      ? `🎯 命中 ${m.lastHitCount} 个好仓（阈值 ${th}，达标）`
+      : `最近一轮命中 ${m.lastHitCount || 0} 个好仓（阈值 ${th}，未达标）`;
     $("monBig").className = "big " + (pass ? "ok" : "no");
     renderChips($("monChips"), m.lastDetails || [], m.lastHits || [], m.lastCodes || []);
   } else {
@@ -175,7 +178,8 @@ function renderSettings(s) {
 
 $("saveSettings").addEventListener("click", () => {
   const warehouses = $("setWhitelist").value.split(/[\s,，、]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
-  const threshold = parseInt($("setThreshold").value, 10) || 5;
+  const t = parseInt($("setThreshold").value, 10);
+  const threshold = (t >= 1) ? t : LX_CONFIG.threshold;   // 空/非法回落默认值，别写成固定的 5
   const maxAttempts = parseInt($("setMaxAttempts").value, 10) || 100;
   if (!warehouses.length) { $("setMsg").textContent = "白名单不能为空"; $("setMsg").style.color = "#dc2626"; return; }
 
@@ -187,10 +191,11 @@ $("saveSettings").addEventListener("click", () => {
 
   const settings = { threshold, maxAttempts, warehouses, retryMin, retryMax };
   chrome.runtime.sendMessage({ type: "SAVE_SETTINGS", settings }, res => {
-    renderSettings((res && res.settings) || settings);
-    $("setMsg").textContent = retryMin === retryMax
-      ? `已保存 ✓（固定 ${retryMin} 分钟）`
-      : `已保存 ✓（${retryMin}–${retryMax} 分钟随机）`;
+    const saved = (res && res.settings) || settings;   // 以后台归一化后的值为准
+    renderSettings(saved);
+    const interval = saved.retryMin === saved.retryMax
+      ? `固定 ${saved.retryMin} 分钟` : `${saved.retryMin}–${saved.retryMax} 分钟随机`;
+    $("setMsg").textContent = `已保存 ✓（阈值 ${saved.threshold}，下一轮生效；${interval}）`;
     setTimeout(() => { $("setMsg").textContent = ""; }, 2500);
   });
 });
@@ -226,10 +231,16 @@ $("dingTest").addEventListener("click", () => {
 });
 chrome.runtime.sendMessage({ type: "GET_DING" }, cfg => { if (cfg) renderDing(cfg); });
 
+// 用户正在编辑设置项时，后台写回 lx_settings 不能把输入框刷回旧值，
+// 否则刚输入的阈值会被覆盖，点保存时提交的其实是旧值
+function settingsEditing() {
+  const el = document.activeElement;
+  return !!el && /^set(Threshold|MaxAttempts|RetryMin|RetryMax|Whitelist)$/.test(el.id || "");
+}
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local") {
     if (changes.lx_monitor) renderMonitor(changes.lx_monitor.newValue);
-    if (changes.lx_settings) renderSettings(changes.lx_settings.newValue);
+    if (changes.lx_settings && !settingsEditing()) renderSettings(changes.lx_settings.newValue);
   }
 });
 chrome.runtime.sendMessage({ type: "GET_MONITOR" }, m => { if (m) renderMonitor(m); });
@@ -280,7 +291,7 @@ function render(st) {
   if (st.status === "done") {
     $("start").disabled = false;
     $("start").textContent = "再跑一次";
-    const pass = st.hitCount >= (st.threshold || 5);
+    const pass = st.hitCount >= (st.threshold || curSettings.threshold || LX_CONFIG.threshold);
     $("result").style.display = "block";
     $("big").textContent = pass
       ? `🎯 命中 ${st.hitCount} 个好仓（达标）`

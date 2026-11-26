@@ -75,33 +75,31 @@ function pickIntervalMinutes(s) {
   return min + Math.random() * (max - min);
 }
 
+// 只在内存里补默认值，绝不回写 storage：
+// 旧版这里有一段迁移，只要缺 migrated010 就把 threshold 无条件改回 3；
+// 而且「读-改-写」整体写回会与 SAVE_SETTINGS 并发（监控每轮都会调 getSettings），
+// 把用户刚存的阈值覆盖回 3，并通过 popup 的 onChanged 把设置输入框一起刷回 3。
 async function getSettings() {
   const o = await chrome.storage.local.get(SETTINGS_KEY);
-  if (o[SETTINGS_KEY]) {
-    const saved = o[SETTINGS_KEY];
-    let dirty = false;
-    if (!saved.migrated010) {  // v0.1.0：阈值默认回归 3，只迁移一次
-      saved.threshold = 3;
-      saved.migrated010 = true;
-      dirty = true;
-    }
-    // v0.1.3：随机轮询区间（默认 10–20 分钟），老配置补默认值
-    if (typeof saved.retryMin !== "number" || typeof saved.retryMax !== "number") {
-      const n = normalizeInterval({ retryMin: LX_CONFIG.retryMinMinutes, retryMax: LX_CONFIG.retryMaxMinutes });
-      saved.retryMin = n.min;
-      saved.retryMax = n.max;
-      dirty = true;
-    }
-    if (dirty) await chrome.storage.local.set({ [SETTINGS_KEY]: saved });
-    return saved;
+  const saved = o[SETTINGS_KEY];
+  if (!saved) {
+    const n = normalizeInterval({ retryMin: LX_CONFIG.retryMinMinutes, retryMax: LX_CONFIG.retryMaxMinutes });
+    const def = {
+      threshold: LX_CONFIG.threshold, maxAttempts: 100, warehouses: LX_CONFIG.warehouses,
+      retryMin: n.min, retryMax: n.max, migrated010: true
+    };
+    await chrome.storage.local.set({ [SETTINGS_KEY]: def });
+    return def;
   }
-  const n = normalizeInterval({ retryMin: LX_CONFIG.retryMinMinutes, retryMax: LX_CONFIG.retryMaxMinutes });
-  const def = {
-    threshold: LX_CONFIG.threshold, maxAttempts: 100, warehouses: LX_CONFIG.warehouses,
-    retryMin: n.min, retryMax: n.max
-  };
-  await chrome.storage.local.set({ [SETTINGS_KEY]: def });
-  return def;
+  const n = normalizeInterval(saved);
+  return Object.assign({}, saved, {
+    threshold: (typeof saved.threshold === "number" && isFinite(saved.threshold) && saved.threshold >= 1)
+      ? saved.threshold : LX_CONFIG.threshold,
+    warehouses: (Array.isArray(saved.warehouses) && saved.warehouses.length)
+      ? saved.warehouses : LX_CONFIG.warehouses,
+    retryMin: n.min,
+    retryMax: n.max
+  });
 }
 
 async function matchCodes(allCodes) {
@@ -250,12 +248,13 @@ async function runFlow(payload) {
     // 心跳：内容脚本运行期间定期 ping，防止 service worker 被回收
     const hb = setInterval(() => { chrome.runtime.getPlatformInfo(() => {}); }, 20000);
 
+    // 达标判定统一在后台 matchCodes() 做，内容脚本只需要返回全部仓码；
+    // 旧版这里传的 threshold: LX_CONFIG.threshold(=3) 从未被使用，删掉以免误导
     const result = await sendToTab(tab.id, {
       cmd: "RUN_FLOW",
       shopKey,
       fileB64,
-      fileName,
-      threshold: LX_CONFIG.threshold
+      fileName
     });
 
     clearInterval(hb);
@@ -281,7 +280,8 @@ async function runFlow(payload) {
       status: "done",
       finishedAt: Date.now(),
       hits: m.hits,
-      hitCount: m.hitCount
+      hitCount: m.hitCount,
+      threshold: m.threshold   // 旧流程结果页按「本轮实际使用的阈值」判定，不再恒按 5
     });
     await setStep("匹配好仓库", "ok", m.pass
       ? `命中 ${m.hitCount} 个（≥${m.threshold} 达标）：${m.hits.join("、")}`
@@ -354,10 +354,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === "SAVE_SETTINGS") {
     const s = Object.assign({}, msg.settings || {});
+    // 阈值必须由后台再校验一次：前台写死 || 5 会把空值/0 存成 5
+    const t = Number(s.threshold);
+    s.threshold = (Number.isFinite(t) && t >= 1) ? Math.floor(t) : LX_CONFIG.threshold;
     const n = normalizeInterval(s);   // 区间非法时自动纠正/交换
     s.retryMin = n.min;
     s.retryMax = n.max;
-    s.migrated010 = true;             // 已按新结构保存，避免再次触发默认值迁移
+    s.migrated010 = true;             // 兼容旧版读取（新版已不再依赖此标记做迁移）
     chrome.storage.local.set({ [SETTINGS_KEY]: s }).then(() => sendResponse({ ok: true, settings: s }));
     return true;
   }
@@ -614,6 +617,7 @@ async function runProbeCycle(isFirst) {
     mon.lastHits = m.hits;
     mon.lastHitCount = m.hitCount;
     mon.lastPass = m.pass;
+    mon.lastThreshold = m.threshold;   // 记录本轮按几判定，改设置后能一眼看出是否已生效
     mon.status = m.pass ? "success" : "waiting";
     mon.history = (mon.history || []).concat([{
       attempt: mon.attempts, ts: Date.now(),
@@ -657,7 +661,7 @@ async function runProbeCycle(isFirst) {
       `页面: localTaskId=${taskIdFromUrl(mon.probedUrl) || "?"}`,
       `动作: ${isFirst ? "首次提交" : "上一步→重新提交"}（耗时 ${res.elapsedSec || "?"}s）`,
       `分配: ${det || (res.allCodes || []).join("、") || "无"}（共 ${(res.allCodes || []).length} 个）`,
-      `命中: ${m.hitCount} 个好仓${m.hits.length ? "（" + m.hits.join("、") + "）" : ""} → ${m.pass ? "✅ 达标，停止重试" : "❌ 未达标"}`,
+      `命中: ${m.hitCount} 个好仓${m.hits.length ? "（" + m.hits.join("、") + "）" : ""}（阈值 ${m.threshold}） → ${m.pass ? "✅ 达标，停止重试" : "❌ 未达标"}`,
       m.pass ? "" : `下次: 约 ${next.delay} 分钟后（${hhmm(mon.nextProbeAt)}）重试（${next.min}–${next.max} 分钟随机）`
     ].filter(Boolean);
     mon.log = (mon.log || []).concat(summary, (res.trace || []).map(l => "  " + l));

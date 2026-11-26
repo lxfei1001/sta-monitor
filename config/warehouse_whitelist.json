@@ -1,5 +1,5 @@
 {
-  "description": "亚马逊好仓库（物流中心编码）白名单。命中数量达到 threshold 即在日志中 ALERT 提醒。",
+  "description": "历史遗留文件，插件不读取，改这里的 threshold 不会生效。实际生效的阈值/白名单请在插件侧边栏「监控设置」里修改（存 chrome.storage.lx_settings）。",
   "threshold": 3,
   "match_scope": "all_warehouses_deduped",
   "notification": {
