@@ -102,10 +102,20 @@ async function getSettings() {
   });
 }
 
+// 白名单条目的合法形态：与内容脚本提取出的仓码一致（SCK4 / ONT8 / IUSJ 这类）。
+// 形态不对的条目永远匹配不上任何仓码，留着只会让人以为配好了；重复条目会让命中数虚高
+const CODE_RE = /^([A-Z]{2,4}\d|IUS[JQP])$/;
+function normalizeWarehouses(list) {
+  return [...new Set((Array.isArray(list) ? list : [])
+    .map(w => String(w).trim().toUpperCase())
+    .filter(w => CODE_RE.test(w)))];
+}
+
 async function matchCodes(allCodes) {
   const st = await getSettings();
   const set = new Set(allCodes.map(c => c.toUpperCase()));
-  const hits = st.warehouses.filter(w => set.has(String(w).toUpperCase()));
+  // 先去重再数：白名单里写了两次 MCC1 也只算 1 个命中
+  const hits = normalizeWarehouses(st.warehouses).filter(w => set.has(w));
   return { hits, hitCount: hits.length, pass: hits.length >= st.threshold, threshold: st.threshold };
 }
 
@@ -360,6 +370,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const n = normalizeInterval(s);   // 区间非法时自动纠正/交换
     s.retryMin = n.min;
     s.retryMax = n.max;
+    // 白名单：后台再规整一次（去重 + 转大写 + 丢掉形态不对的条目）；全被丢光则保留原白名单
+    const cleaned = normalizeWarehouses(s.warehouses);
+    if (cleaned.length) s.warehouses = cleaned;
     s.migrated010 = true;             // 兼容旧版读取（新版已不再依赖此标记做迁移）
     chrome.storage.local.set({ [SETTINGS_KEY]: s }).then(() => sendResponse({ ok: true, settings: s }));
     return true;
@@ -431,12 +444,25 @@ async function startMonitor(rawId) {
   return { ok: false, error: `localTaskId 无效：应为 18–19 位纯数字或领星 STA 页面 URL，当前「${raw.slice(0, 30)}」${hint}` };
 }
 
+// 会话令牌：每次「开始监控 / 停止监控」都会递增并落库。探测是异步长流程，手里拿的是
+// 启动那一刻读到的 monitor 快照；期间用户点了停止（或改成监控别的任务），快照就已经过期。
+// 过期后所有写回 / 排下一轮 / 通知都必须丢弃——旧版会拿旧快照整份覆盖回去，
+// 把 active:false 冲成 true，出现「点了停止监控还在跑」「换了任务 ID 实际还在监控旧的」
+const STALE_SESSION = new Error("STALE_SESSION");
+
 async function beginMonitor(id) {
+  // 先叫停仍在运行的上一轮探测，再换会话令牌
+  const prev = await getMonitor();
+  if (prev && prev.active && prev.tabId) {
+    try { chrome.tabs.sendMessage(prev.tabId, { cmd: "STOP_PROBE" }, () => void chrome.runtime.lastError); } catch (e) {}
+  }
   await setMonitor({
     active: true, localTaskId: id, attempts: 0,
+    session: ((prev && prev.session) || 0) + 1,
     status: "starting", startedAt: Date.now(), tabId: null
   });
-  runProbeCycle(true); // 异步启动首次探测
+  runProbeCycle(true) // 异步启动首次探测
+    .catch(e => dbg("探测周期异常退出: " + (e && e.message)));
   return { ok: true };
 }
 
@@ -448,16 +474,21 @@ async function stopMonitor() {
       try { chrome.tabs.sendMessage(m.tabId, { cmd: "STOP_PROBE" }, () => void chrome.runtime.lastError); } catch (e) {}
     }
     m.active = false; m.status = "stopped";
+    // 令牌 +1：即使 STOP_PROBE 没送到页面（页面还在加载、刚被重开），在跑的那一轮也写不回来
+    m.session = (m.session || 0) + 1;
     await setMonitor(m);
   }
 }
 
 chrome.alarms.onAlarm.addListener(al => {
-  if (al.name === ALARM_NAME) runProbeCycle(false);
+  if (al.name === ALARM_NAME) runProbeCycle(false).catch(e => dbg("探测周期异常退出: " + (e && e.message)));
 });
 
 // 安排下一次重试：在设置区间内随机取延迟（分钟，保留 1 位小数，最小 1 分钟）
-async function scheduleRetry() {
+// session：排期前核对令牌，本轮已过期就不再排（否则停止后会被这口闹钟救活）
+async function scheduleRetry(session) {
+  const cur = await getMonitor();
+  if (session !== undefined && (!cur || cur.session !== session)) throw STALE_SESSION;
   const s = await getSettings();
   const raw = pickIntervalMinutes(s);
   const delay = Math.max(1, Math.round(raw * 10) / 10);
@@ -468,10 +499,14 @@ async function scheduleRetry() {
 async function runProbeCycle(isFirst) {
   const mon = await getMonitor();
   if (!mon || !mon.active) return;
+  // 本轮的会话令牌；之后每次写回前都核对，变了就整轮丢弃（见 STALE_SESSION 说明）
+  const session = mon.session;
+  const stale = async () => { const cur = await getMonitor(); return !cur || cur.session !== session; };
+  const commit = async () => { if (await stale()) throw STALE_SESSION; await setMonitor(mon); };
   const settings = await getSettings();
   if ((mon.attempts || 0) >= settings.maxAttempts) {
     mon.active = false; mon.status = "maxed";
-    await setMonitor(mon);
+    await commit();
     chrome.alarms.clear(ALARM_NAME);
     const best = Math.max(0, ...(mon.history || [{ hitCount: 0 }]).map(h => h.hitCount || 0));
     notify("监控已停止", `已达最大轮询次数（${settings.maxAttempts} 次），历史最高命中 ${best} 个好仓`);
@@ -480,7 +515,7 @@ async function runProbeCycle(isFirst) {
   mon.attempts = (mon.attempts || 0) + 1;
   mon.status = "probing";
   mon.lastProbeAt = Date.now();
-  await setMonitor(mon);
+  await commit();
   reqLogging = true;
 
   try {
@@ -545,7 +580,7 @@ async function runProbeCycle(isFirst) {
         await new Promise(r => setTimeout(r, 3000));
       }
       mon.tabId = tabId;
-      await setMonitor(mon);
+      await commit();
     }
 
     // 硬校验：动手前再确认一次页面确实属于目标任务
@@ -567,12 +602,21 @@ async function runProbeCycle(isFirst) {
       if (/任务不匹配/.test(e.message)) throw e;   // 校验失败要中断
       /* 取不到标签页信息则交给后续流程报错 */
     }
-    await setMonitor(mon);
+    await commit();
 
     // 超时给足 600s：最坏情况 = 拟人停顿 + 手动兜底等待(300s) + 提取编码(90s)，
     // 默认 360s 会在内容脚本还在干活时就误报超时
-    const res = await sendToTab(tabId, { cmd: "RUN_PROBE", isFirst: !!isFirst }, 600000);
+    let res = await sendToTab(tabId, { cmd: "RUN_PROBE", isFirst: !!isFirst }, 600000);
+    // 「开始监控」时上一轮探测可能还没退出（内容脚本正处在等待里）。它收到 STOP_PROBE 后
+    // 最多再过一两分钟就会结束，这里稍等重发即可，不必让新一轮带着错误去等 10–20 分钟
+    for (let i = 0; res && res.error === "已有任务在运行" && i < 20; i++) {
+      dbg("上一轮探测尚未退出，3 秒后重发探测指令…");
+      await new Promise(r => setTimeout(r, 3000));
+      if (await stale()) return;
+      res = await sendToTab(tabId, { cmd: "RUN_PROBE", isFirst: !!isFirst }, 600000);
+    }
     reqLogging = false;
+    if (await stale()) return;
 
     // 复检：探测过程中页面可能被 SPA 重定向（领星遇到无效 ID 会跳走），
     // 此时结果不属于目标任务，必须丢弃，绝不记账
@@ -596,7 +640,7 @@ async function runProbeCycle(isFirst) {
       mon.nextProbeAt = 0;
       mon.nextDelayMin = 0;
       chrome.alarms.clear(ALARM_NAME);
-      await setMonitor(mon);
+      await commit();
       await saveLog({ ts: Date.now(), kind: "monitor", localTaskId: mon.localTaskId, attempt: mon.attempts, error: mon.lastError });
       notify("⛔ 监控未启动：任务不可用", `${mon.lastError} ｜ STA ${mon.localTaskId} ｜ 请核对后重新开始`);
       return;
@@ -605,11 +649,17 @@ async function runProbeCycle(isFirst) {
     if (res.stopped) {
       reqLogging = false;
       mon.active = false; mon.status = "stopped";
-      await setMonitor(mon);
+      await commit();
       return;
     }
 
     const m = await matchCodes(res.allCodes || []);
+    // 整页兜底读到的「命中」不可信（可能来自备选方案卡片，实测备选里常出现 GEU3/TCY2 这类白名单仓）：
+    // 不据此判达标，只在日志里标成「疑似」，本轮按未达标继续重试
+    if (m.pass && res.source === "page-fallback") {
+      m.unconfirmed = m.hits.slice();
+      m.hits = []; m.hitCount = 0; m.pass = false;
+    }
     const empty = !(res.allCodes && res.allCodes.length);
     mon.emptyRounds = empty ? (mon.emptyRounds || 0) + 1 : 0;
     mon.lastCodes = res.allCodes || [];
@@ -636,7 +686,7 @@ async function runProbeCycle(isFirst) {
       mon.nextProbeAt = 0;
       mon.nextDelayMin = 0;
       chrome.alarms.clear(ALARM_NAME);
-      await setMonitor(mon);
+      await commit();
       await saveLog({ ts: Date.now(), kind: "monitor", localTaskId: mon.localTaskId, attempt: mon.attempts, error: mon.lastError });
       notify("⛔ 监控已停止：读不到仓库分配", `${mon.lastError} ｜ STA ${mon.localTaskId}`);
       return;
@@ -645,7 +695,7 @@ async function runProbeCycle(isFirst) {
     // 未达标：先按随机区间排好下一轮，好把真实间隔写进本轮日志
     let next = null;
     if (!m.pass) {
-      next = await scheduleRetry();
+      next = await scheduleRetry(session);
       mon.nextDelayMin = next.delay;
       mon.nextProbeAt = Date.now() + next.delay * 60000;
       mon.retryRange = [next.min, next.max];
@@ -659,18 +709,22 @@ async function runProbeCycle(isFirst) {
     const summary = [
       `━━━ 探测 #${mon.attempts} ━━━ ${new Date().toLocaleString()}`,
       `页面: localTaskId=${taskIdFromUrl(mon.probedUrl) || "?"}`,
-      `动作: ${isFirst ? "首次提交" : "上一步→重新提交"}（耗时 ${res.elapsedSec || "?"}s）`,
+      `动作: ${isFirst ? "首次提交" : "重新提交装箱"}（耗时 ${res.elapsedSec || "?"}s）`,
       `分配: ${det || (res.allCodes || []).join("、") || "无"}（共 ${(res.allCodes || []).length} 个）`,
+      `仓码来源: ${{ shipment: "当前方案货件明细", "option-card": "选中的方案卡片（明细未出齐）", loading: "加载中" }[res.source] || "整页兜底（可能混入备选方案仓码）"}`,
+      m.unconfirmed && m.unconfirmed.length ? `⚠️ 疑似命中（兜底读取，未经明细确认，不计达标）: ${m.unconfirmed.join("、")}` : "",
+      (res.otherCodes || []).length ? `页面其他仓码(未计入判定): ${res.otherCodes.join("、")}` : "",
       `命中: ${m.hitCount} 个好仓${m.hits.length ? "（" + m.hits.join("、") + "）" : ""}（阈值 ${m.threshold}） → ${m.pass ? "✅ 达标，停止重试" : "❌ 未达标"}`,
       m.pass ? "" : `下次: 约 ${next.delay} 分钟后（${hhmm(mon.nextProbeAt)}）重试（${next.min}–${next.max} 分钟随机）`
     ].filter(Boolean);
     mon.log = (mon.log || []).concat(summary, (res.trace || []).map(l => "  " + l));
     if (mon.log.length > 400) mon.log = mon.log.slice(-400);
-    await setMonitor(mon);
+    await commit();
 
     await saveLog({
       ts: Date.now(), kind: "monitor", localTaskId: mon.localTaskId,
       attempt: mon.attempts, allCodes: res.allCodes || [], details: res.details || [],
+      source: res.source || "", otherCodes: res.otherCodes || [],
       hits: m.hits, hitCount: m.hitCount, pass: m.pass,
       rawText: (res.rawText || "").slice(0, 3000)
     });
@@ -688,6 +742,9 @@ async function runProbeCycle(isFirst) {
     }
   } catch (e) {
     reqLogging = false;
+    // 本轮已过期（用户已停止 / 已切换监控任务）：不写回、不排期、不通知，直接静默退出
+    if (e === STALE_SESSION) return;
+    if (await stale()) return;
     mon.status = "error";
     mon.lastError = (e && e.message) || "未知错误";
 
@@ -697,17 +754,17 @@ async function runProbeCycle(isFirst) {
       mon.nextProbeAt = 0;
       mon.nextDelayMin = 0;
       chrome.alarms.clear(ALARM_NAME);
-      await setMonitor(mon);
+      await commit();
       await saveLog({ ts: Date.now(), kind: "monitor", localTaskId: mon.localTaskId, attempt: mon.attempts, error: mon.lastError });
       notify("⛔ 监控已停止：任务 ID 不匹配", mon.lastError + " ｜ 请核对 localTaskId 后重新开始");
       return;
     }
 
-    const next = await scheduleRetry();
+    const next = await scheduleRetry(session);
     mon.nextDelayMin = next.delay;
     mon.nextProbeAt = Date.now() + next.delay * 60000;
     mon.retryRange = [next.min, next.max];
-    await setMonitor(mon);
+    await commit();
     await saveLog({ ts: Date.now(), kind: "monitor", localTaskId: mon.localTaskId, attempt: mon.attempts, error: mon.lastError });
     notify("监控出错，预计 " + hhmm(mon.nextProbeAt) + " 自动重试", mon.lastError);
   }

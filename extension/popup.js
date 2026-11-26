@@ -177,11 +177,19 @@ function renderSettings(s) {
 }
 
 $("saveSettings").addEventListener("click", () => {
-  const warehouses = $("setWhitelist").value.split(/[\s,，、]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
+  // 分隔符兼容：空格 / 中英文逗号 / 顿号 / 中英文分号
+  const raw = $("setWhitelist").value.split(/[\s,，、;；]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
+  const warehouses = [...new Set(raw)];   // 去重：同一个仓写两遍不能算两个命中
+  const showErr = msg => { $("setMsg").textContent = msg; $("setMsg").style.color = "#dc2626"; };
+  if (!raw.length) { showErr("白名单不能为空"); return; }
+  // 形态不对的条目（如带中文分号整条粘在一起、拼错的仓码）永远匹配不上，保存前就拦住并指出来
+  const bad = warehouses.filter(w => !/^([A-Z]{2,4}\d|IUS[JQP])$/.test(w));
+  if (bad.length) { showErr(`白名单格式不正确：${bad.slice(0, 5).join("、")}${bad.length > 5 ? " 等" : ""}（应为 SCK4 / IUSJ 这样的仓码，用逗号分隔）`); return; }
+  if (warehouses.length !== raw.length) $("whCount").textContent = `当前 ${warehouses.length} 个（已自动去重）`;
+
   const t = parseInt($("setThreshold").value, 10);
   const threshold = (t >= 1) ? t : LX_CONFIG.threshold;   // 空/非法回落默认值，别写成固定的 5
   const maxAttempts = parseInt($("setMaxAttempts").value, 10) || 100;
-  if (!warehouses.length) { $("setMsg").textContent = "白名单不能为空"; $("setMsg").style.color = "#dc2626"; return; }
 
   let retryMin = parseInt($("setRetryMin").value, 10);
   let retryMax = parseInt($("setRetryMax").value, 10);

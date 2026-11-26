@@ -561,38 +561,128 @@
   }
 
   // ---------- 第4步：提取物流中心编码（步骤③页面） ----------
-  // 实测：编码以「中部RFD2」「东部MEM1」等形式出现在页面文本中
+  // 只统计「当前选中方案」实际分配给货件的仓码。
+  // 旧版把「入库配置选项」之后的整页文本全扫一遍，会把备选方案卡片、地址、说明文字里
+  // 出现的好仓码（如「西部GEU2」）也算成本轮命中，命中数虚高，阈值 2 时会在只有
+  // 1 个真实好仓的情况下提前停止。
+  //
+  // 实测（2026-11）第③步是渐进渲染的：先出「生成入库配置选项中 xx%」→ 再出方案卡片
+  // （.placement-option-item-container，选中的带 is-selected）→ 几秒后才出货件明细卡片。
+  // 所以来源分三级，谁先到且可靠就用谁：
+  //   shipment    货件明细渲染完整（物流中心编码 + 配送地址）
+  //   option-card 明细还没出齐，用「选中方案卡片」上的仓码清单（它就是当前方案的全部分仓）
+  //   page-fallback 两者都读不到才整页兜底——可能混入备选方案仓码，后台不会据此判达标
+  const SPECIAL_CODES = ["IUSJ", "IUSQ", "IUSP"];   // 无数字的 4 字母仓码
+  const CODE_TOKEN = "[A-Z]{2,4}\\d|IUS[JQP]";
+
+  // 「地区+仓码」成对解析：方案卡片上每个仓都带地区前缀（西部SCK4东部TEB9中部FTW1…）→ { 仓码: 地区 }
+  // 不能用 \b 收尾：页面文本去掉空白后「中部FTW1」会和下一行「1个货件」粘成
+  // 「中部FTW11」，\b 会失效导致地区标签丢失。只要后面不再跟大写字母即可。
+  function parseRegionCodes(t) {
+    const regionOf = {};
+    const re = new RegExp("(东部|南部|西部|中部|北部)(" + CODE_TOKEN + ")(?![A-Z])", "g");
+    let m;
+    while ((m = re.exec(t)) !== null) {
+      if (!regionOf[m[2]]) regionOf[m[2]] = m[1];
+    }
+    return regionOf;
+  }
+
+  // 货件明细里的仓码：「配送地址」前缀固定是 CODE-数字（CLT2-10240 / MCC1-3300），
+  // 「物流中心编码」字段后也紧跟一个独立 CODE。两处都读并取并集——
+  // 旧版只要地址里读到一个就不再读字段，门牌号不足 3 位的货件（XXX1-99 Main St）会被漏掉。
+  function readShipmentCodes(t) {
+    const found = new Set();
+    let m;
+    const addrRe = new RegExp("\\b(" + CODE_TOKEN + ")-\\d{3,}\\b", "g");
+    while ((m = addrRe.exec(t)) !== null) found.add(m[1]);
+    const labRe = new RegExp("物流中心编码[^A-Z]{0,12}(" + CODE_TOKEN + ")\\b", "g");
+    while ((m = labRe.exec(t)) !== null) found.add(m[1]);
+    return [...found];
+  }
+
+  const squashed = el => ((el && el.innerText) || "").replace(/\s+/g, "");
+
+  // 当前选中的方案卡片。类名万一被领星改掉，再退一步按「placement-option + selected/active」找
+  function selectedOptionCard() {
+    try {
+      const sel = document.querySelector(".placement-option-item-container.is-selected");
+      if (sel) return sel;
+      return [...document.querySelectorAll("[class*=placement-option][class*=selected], [class*=placement-option][class*=active], [aria-selected=true], [aria-checked=true]")]
+        .find(visibleText) || null;
+    } catch (e) { return null; }
+  }
+  function otherOptionCards() {
+    try {
+      return [...document.querySelectorAll(".placement-option-item-container:not(.is-selected)")].filter(visibleText);
+    } catch (e) { return []; }
+  }
+
   function scanCodes() {
     const full = (document.body.innerText || "").replace(/\s+/g, "");
     const idx = full.indexOf("入库配置选项");
     // 只扫入库配置之后的文本：向导标题「创建STA」+步骤序号会被拼成 STA1 之类的假编码
     const t = idx >= 0 ? full.slice(idx) : "";
-    const set = new Set();
-    if (!t) return { codes: [], details: [] };
-    (t.match(/\b[A-Z]{2,4}\d\b/g) || []).forEach(c => set.add(c));
-    // 白名单中无数字的特殊码（IUSJ/IUSQ/IUSP）
-    ["IUSJ", "IUSQ", "IUSP"].forEach(c => { if (t.includes(c)) set.add(c); });
-    // 带地区标签的明细
-    const details = [];
-    const re = /([\u4e00-\u9fa5]{1,2})([A-Z]{2,4}\d)\b/g;
-    let m; const seen = new Set();
-    while ((m = re.exec(t)) !== null) {
-      if (seen.has(m[2])) continue;
-      seen.add(m[2]);
-      details.push({ region: m[1], code: m[2] });
+    const none = source => ({ codes: [], details: [], source, otherCodes: [] });
+    if (!t) return none("empty");
+    // 加载中一律视为没结果，继续等：半截页面不能拿来判定
+    // （「生成入库配置选项中 20%」：t 是从「入库配置选项」起切的，看不到前面的「生成」，所以要在 full 上判断）
+    if (/入库配置选项中\d{0,3}%/.test(full)) return none("loading");
+
+    // ① 货件明细：渲染了几个「物流中心编码」块，和选中卡片声明的「N个货件」对得上才算出齐
+    const detailCodes = readShipmentCodes(t);
+    const detailCount = (t.match(/物流中心编码/g) || []).length;
+    // ② 选中方案卡片
+    const cardText = squashed(selectedOptionCard());
+    const cardCodes = Object.keys(parseRegionCodes(cardText));
+    const declared = (cardText.match(/(\d+)个货件/) || [])[1];
+
+    const detailsReady = detailCodes.length > 0 && (!declared || detailCount >= Number(declared));
+    let codes, source;
+    if (detailsReady) { codes = detailCodes; source = "shipment"; }
+    else if (cardCodes.length) { codes = cardCodes; source = "option-card"; }
+    else if (detailCodes.length) { codes = detailCodes; source = "shipment"; }
+    else {
+      // ③ 兜底：只用于对照与留痕，不作为达标依据（见后台 runProbeCycle）
+      codes = [...pageCodes(t)]; source = "page-fallback";
     }
-    return { codes: [...set], details };
+
+    // 地区标签只认「东/南/西/中/北部」，别再把「物流中心编码FTW1」抓成 region=编码
+    const regionOf = parseRegionCodes(t);
+    const details = codes.map(c => ({ region: regionOf[c] || "", code: c }));
+
+    // 页面上其它方案里的仓码：只写进日志供人核对，绝不参与判定。
+    // 优先读未选中的方案卡片（准确）；页面结构对不上时退回整页文本里出现过的其它仓码
+    const altCodes = [...new Set(otherOptionCards().reduce((acc, c) => acc.concat(Object.keys(parseRegionCodes(squashed(c)))), []))];
+    const otherCodes = (altCodes.length ? altCodes : [...pageCodes(t)]).filter(c => !codes.includes(c));
+    return { codes, details, source, otherCodes };
+  }
+
+  // 整页文本里出现过的仓码（\b 版；「ABQ21个货件」这类粘连会漏，所以只用于日志对照）
+  function pageCodes(t) {
+    const pageSet = new Set();
+    (t.match(/\b[A-Z]{2,4}\d\b/g) || []).forEach(c => pageSet.add(c));
+    SPECIAL_CODES.forEach(c => { if (t.includes(c)) pageSet.add(c); });
+    return pageSet;
   }
 
   async function extractCodes(nudge) {
     report("提取物流中心编码", "doing", "等待亚马逊返回仓库分配（最长90秒）…");
-    let codes = [], details = [];
+    let codes = [], details = [], source = "empty", otherCodes = [];
     const t0 = Date.now();
     let nudged = false;
+    let fallbackSince = 0;   // 第一次只读到兜底结果的时刻：再多等一会，看明细/卡片会不会渲染出来
     while (Date.now() - t0 < 90000) {
       if (stopRequested) return { stopped: true };
       const r = scanCodes();
-      if (r.codes.length) { codes = r.codes; details = r.details; break; }
+      if (r.codes.length) {
+        // 兜底结果不可靠：最多再等 30 秒，争取换成「货件明细 / 选中卡片」这种可靠来源
+        if (r.source === "page-fallback" && !fallbackSince) fallbackSince = Date.now();
+        if (r.source !== "page-fallback" || Date.now() - fallbackSince > 30000) {
+          codes = r.codes; details = r.details; source = r.source; otherCodes = r.otherCodes;
+          break;
+        }
+      }
       // 有些任务提交装箱后不自动跳转，停在②步等「下一步」——20秒无编码就点它进第③步
       if (nudge && !nudged && Date.now() - t0 > 20000) {
         const next = [...document.querySelectorAll("button")].find(b =>
@@ -614,10 +704,18 @@
       const a = await waitUserAction(120000);
       if (a.type === "stop") return { stopped: true };
       const r = scanCodes();
-      codes = r.codes; details = r.details;
+      codes = r.codes; details = r.details; source = r.source; otherCodes = r.otherCodes;
     }
     dbg("提取到编码: " + codes.join(",") + " 明细:" + JSON.stringify(details));
-    return { allCodes: codes, details, rawText: (document.body.innerText || "").slice(0, 6000) };
+    if (source === "option-card") dbg("仓码取自选中的方案卡片（货件明细尚未渲染完整，以卡片清单为准）");
+    if (source === "page-fallback") {
+      dbg("⚠️ 未读到货件明细和选中方案卡片，退回整页扫描：可能混入备选方案仓码，本轮命中不计达标");
+    }
+    if (otherCodes.length) dbg("页面其他仓码(未计入判定): " + otherCodes.join(","));
+    return {
+      allCodes: codes, details, source, otherCodes,
+      rawText: (document.body.innerText || "").slice(0, 6000)
+    };
   }
 
   // ---------- 主流程 ----------
@@ -642,7 +740,10 @@
 
       setBar("完成！结果见插件弹窗", false);
       setTimeout(removeBar, 8000);
-      return { allCodes: s4.allCodes, rawText: s4.rawText };
+      return {
+        allCodes: s4.allCodes, details: s4.details, source: s4.source,
+        otherCodes: s4.otherCodes, rawText: s4.rawText
+      };
     } catch (e) {
       dbg("FLOW ERROR: " + (e && e.message));
       setBar("出错：" + (e && e.message), false);
@@ -751,37 +852,55 @@
         return { error: bad, invalidTask: true };
       }
 
-      // 判定是否需要先回上一步：
-      // 页面出现「申报货件并提交配送服务」= 当前在第③步（配送服务），
-      // 「提交装箱并继续」在第②步，必须先点上一步（铁律：那个申报按钮永远不点）
-      const hasFinalBtn = [...document.querySelectorAll("button")].some(b =>
+      // 按当前所在步骤决定怎么回到装箱步（只看可见按钮）：
+      //   ③ 配送服务：有「申报货件并提交配送服务」或页面已有入库配置 → 点「上一步」
+      //   ② 商品装箱：有「提交装箱并继续」→ 什么都不点，直接提交
+      //   ① 选择发货商品：只有「下一步」（实测这一步没有「上一步」）→ 点「下一步」
+      //   ④ 及以后：有「上一步」但没上面这些 → 点「上一步」往回走
+      // 旧逻辑只要是非首轮就无条件点「上一步」。但第③步的页面一刷新/重开就会停在第②步，
+      // 再点「上一步」会退到第①步，那里没有「提交装箱」按钮：每轮空等约 9 分钟读到 0 个编码，
+      // 连续两轮后监控以「读不到仓库分配」永久停止。
+      const wizardBtn = text => [...document.querySelectorAll("button")].find(b =>
+        (b.textContent || "").replace(/\s/g, "") === text && b.getBoundingClientRect().width > 0);
+      const hasFinalBtn = () => [...document.querySelectorAll("button")].some(b =>
         (b.textContent || "").replace(/\s/g, "").includes("申报货件并提交配送服务") && b.getBoundingClientRect().width > 0);
-      const hasConfig = /入库配置选项/.test(document.body.innerText || "");
-      if (hasFinalBtn) dbg("检测到第③步（申报货件按钮在场），需先回上一步");
+      const hasConfig = () => /入库配置选项/.test(document.body.innerText || "");
+      if (hasFinalBtn()) dbg("检测到第③步（申报货件按钮在场），需先回上一步");
 
-      // 非首次 / 在第③步 / 页面残留配置：先点「上一步」回到装箱步骤
-      if (!msg.isFirst || hasFinalBtn || hasConfig) {
-        const back = [...document.querySelectorAll("button")].find(b =>
-          (b.textContent || "").replace(/\s/g, "") === "上一步" && b.getBoundingClientRect().width > 0);
-        if (back) {
-          await jitter(J("beforeClick") || [1000, 5000], "点「上一步」前");
-          back.click();
-          dbg("已点击上一步");
-          report("返回装箱步骤", "ok", "已点上一步");
-          // 等「提交装箱并继续」出现（最长10秒），别固定傻等
-          let ready = false;
-          for (let t = 0; t < 10; t++) {
-            await sleep(1000);
-            if ([...document.querySelectorAll("button")].some(b =>
-              (b.textContent || "").replace(/\s/g, "").includes("提交装箱") && b.getBoundingClientRect().width > 0)) {
-              ready = true; break;
-            }
-          }
-          dbg(ready ? "已回到装箱步骤" : "上一步后未见提交按钮（继续尝试匹配）");
-        } else {
-          dbg("未找到「上一步」（可能已在装箱步骤）");
-        }
+      // 页面刚加载时向导按钮可能还没渲染出来：先等任一相关按钮出现（最长约8秒），再判断步骤
+      for (let t = 0; t < 8 && !wizardBtn("提交装箱并继续") && !wizardBtn("上一步") && !wizardBtn("下一步") && !hasFinalBtn(); t++) {
+        await sleep(1000);
       }
+      if (stopRequested) return { stopped: true };
+
+      let moves = 0;
+      while (!wizardBtn("提交装箱并继续") && moves < 4) {
+        if (stopRequested) return { stopped: true };
+        let btn, label;
+        if (hasFinalBtn() || hasConfig()) { btn = wizardBtn("上一步"); label = "上一步"; }
+        else if (wizardBtn("上一步")) { btn = wizardBtn("上一步"); label = "上一步"; }
+        else if (wizardBtn("下一步")) { btn = wizardBtn("下一步"); label = "下一步"; }
+        else break;
+        if (!btn) {
+          dbg(`已在第③步但未找到「上一步」按钮`);
+          break;
+        }
+        moves++;
+        await jitter(J("beforeClick") || [1000, 5000], `点「${label}」前`);
+        if (stopRequested) return { stopped: true };
+        btn.click();
+        dbg(`已点击${label}（第 ${moves} 次，回到装箱步骤）`);
+        report("返回装箱步骤", "doing", `已点${label}`);
+        // 等「提交装箱并继续」出现（最长10秒），别固定傻等
+        let ready = false;
+        for (let t = 0; t < 10; t++) {
+          await sleep(1000);
+          if (stopRequested) return { stopped: true };
+          if (wizardBtn("提交装箱并继续")) { ready = true; break; }
+        }
+        if (ready) { dbg("已回到装箱步骤"); break; }
+      }
+      if (!wizardBtn("提交装箱并继续")) dbg("尚未回到装箱步骤（继续尝试匹配提交按钮）");
 
       // 找提交按钮：精确匹配 → 模糊包含 → 「创建」
       // 找不到时的恢复顺序：点「编辑」（拆分确认页，里面通常有提交装箱）→ 点「上一步」（回装箱步骤）→ 等人工
